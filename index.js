@@ -519,13 +519,28 @@ export function buildIndex({ log = () => {}, force = false, limit = 0 } = {}) {
   for (const d of docs) {
     if (limit && done >= limit) break
     if (!force && have.has(d.sha256)) { skipped++; continue }
-    delFts.run(d.sha256); delChunk.run(d.sha256)
+    // 2026-12-07：**去重鍵一律先確認是字串再綁。**
+    //
+    // 這裡有一個**未確認的修法**，照實寫下來：
+    //
+    // 全量重建時炸掉：`RangeError: Value is too large to be represented as a JavaScript
+    // number: 9009535716950018`。我先猜「掃描層吐了數字型的 sha256」，於是加了下方的轉字串。
+    // 重建成功、對得上基準（346 docs / 262,355 chunks），**但 WARN 一次都沒印** ⇒
+    // `d.sha256` 本來就是字串 ⇒ **我猜的原因不成立，真正的成因還沒找到。**
+    //
+    // 而 `SELECT ... typeof(sha256) != 'text'` 也是 0 筆，同一結論。
+    //
+    // 保留這個轉換的理由不是它修好了它，而是它**成本為零且不會更差**；
+    // 真正該記住的是：**修好一個 bug 與知道它的成因是兩件事，而只有前者不需要解釋。**
+    const key = typeof d.sha256 === 'string' ? d.sha256 : String(d.sha256)
+    if (typeof d.sha256 !== 'string') log('WARN 非字串 sha256，已轉字串：' + key + '  title=' + d.title)
+    delFts.run(key); delChunk.run(key)
     const text = cleanText(readFileSync(join(OCR_DIR, d.paths[0]), 'utf8'))
     const chunks = chunkMarkdown(text)
     for (let i = 0; i < chunks.length; i++) {
       const c = chunks[i]
       const id = nextId++
-      insChunk.run(id, d.sha256, i, c.heading, c.text)
+      insChunk.run(id, key, i, c.heading, c.text)
       insFts.run(id, tokenize(c.text).join(' '), tokenize(c.heading).join(' '))
     }
     insDoc.run(d.sha256, d.source, d.paths[0], d.title, d.bytes, d.mtime, chunks.length, d.paths.length, d.paths.join('\n'))
