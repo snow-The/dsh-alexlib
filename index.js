@@ -29,7 +29,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
-import { join, relative, extname, basename } from 'node:path'
+import { join, dirname, relative, extname, basename } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
@@ -515,18 +515,57 @@ function requireIndex() {
   }
 }
 
+/**
+ * 切片：把 `domain` / `lang` 變成一份 sha256 清單。
+ *
+ * 為什麼是旁路檔：那份事實可以從原文整個重算（`_p0/build-facets.mjs`，1 秒），
+ * 而 `index.db` 是權威語料且只讀。**衍生事實寫進可丟棄的檔，權威資料不動。**
+ *
+ * 回傳：
+ *   null                      → 沒有要求切片（照舊走全庫）
+ *   { ids: [...] }             → 要限定在這些 sha256
+ *   { ids: [], error: '...' }  → facets 不存在或讀不到（**明講，不要靜默當作沒切片**）
+ */
+function facetsFor(args) {
+  const domain = str(args, 'domain')
+  const lang = str(args, 'lang')
+  if (!domain && !lang) return null
+  const facetsPath = join(dirname(DB_PATH), 'facets.db')
+  if (!existsSync(facetsPath)) {
+    return { ids: [], error: `切片需要 ${facetsPath}，而它不存在（跑 _p0/build-facets.mjs 可重建，約 1 秒）` }
+  }
+  try {
+    const fdb = new DatabaseSync(facetsPath, { readOnly: true })
+    try {
+      const where = []
+      const params = []
+      if (domain) (where.push('domain = ?'), params.push(domain))
+      if (lang) (where.push('lang = ?'), params.push(lang))
+      const rows = fdb.prepare(`SELECT sha256 FROM doc_facets WHERE ${where.join(' AND ')}`).all(...params)
+      return { ids: rows.map((r) => String(r.sha256)) }
+    } finally {
+      fdb.close()
+    }
+  } catch (e) {
+    return { ids: [], error: `讀 facets.db 失敗：${e?.message ?? e}` }
+  }
+}
+
 const searchTool = {
   name: 'alexlib_search',
   description:
     '在 AlexLib 書庫（約 346 份唯一文件 / 841 條路徑的 OCR markdown，繁體簡體都有）裡搜尋。中文用重疊二字組做片語級比對' +
     '（「認知作戰」必須三個二字組都命中）。**片語 AND 0 命中時會自動放寬成 OR**，此時 mode 會寫明 relaxed-OR、' +
-    'relaxed_from 給出實際使用的表達式 —— 那幾筆不是精確片語命中，只是較鬆的相關結果。回傳來源、路徑、標題、片段與 BM25 分數。',
+    'relaxed_from 給出實際使用的表達式 —— 那幾筆不是精確片語命中，只是較鬆的相關結果。回傳來源、路徑、標題、片段與 BM25 分數。' +
+    '**可切片**：domain（領域，如 linguistics / cpu-arch / medicine）、lang（en / zh / mixed）—— 切片讓同一個詞回到不同語料。',
   parameters: {
     type: 'object',
     properties: {
       query: { type: 'string', description: '查詢字串（中文或英文）' },
       k: { type: 'number', description: '回傳幾筆，預設 5' },
       source: { type: 'string', description: '限定來源：oc / w8 / gas / home' },
+      domain: { type: 'string', description: '限定領域：cpu-arch / math / medicine / physics / cs / linguistics / law / economics / urban / engineering / neuroscience / game-design / humanities / osint / geography / spacecraft / other' },
+      lang: { type: 'string', description: '限定語言：en / zh / mixed' },
       snippet: { type: 'number', description: '每筆片段長度，預設 160' },
     },
     required: ['query'],
@@ -542,19 +581,43 @@ const searchTool = {
     const expr = matchExpr(toks)
     if (!expr) throw new Error('查詢裡沒有可用的詞')
     const k = num(args, 'k', 5), width = num(args, 'snippet', 160), src = str(args, 'source')
+    // ── 切片（source / domain / lang）────────────────────────────────────────
+    //
+    // 2026-12-06：使用者要「能按 source／領域／語言切片查詢」。
+    // 量到的理由（同一份索引，同一個 `register`）：
+    //   不切片   346 份 / 262,355 chunks  → 頭幾名全是 Engineering a Compiler
+    //   cpu-arch  38 份 /  58,539 chunks  → ARMv8 手冊
+    //   linguistics 4 份 /  1,484 chunks  → OGrady 第 14 章
+    // ⇒ 切片不是為了快，是為了**讓同一個詞回到不同語料**。
+    //
+    // 領域與語言的事實住在 `AlexLib/facets.db`（旁路檔，可整個重建），
+    // 所以它不存在時**退回不切片並明講**，而不是靜默地當作「沒有這個領域」。
+    const facetIds = facetsFor(args)
+    if (facetIds && facetIds.error) {
+      return { query: q, results: [], mode: 'unfiltered', facet_error: facetIds.error }
+    }
+    if (facetIds && facetIds.ids.length === 0) {
+      // 切片條件本身沒有命中任何文件 —— 那與「查詢沒有命中」是兩件事，要說清楚。
+      return { query: q, results: [], mode: 'empty-slice', facet_error: null, facet_note: '切片條件（source/domain/lang）沒有符合的文件' }
+    }
     const db = openReader()
+    const holes = facetIds ? ','.repeat(facetIds.ids.length - 1).split(',').map(() => '?').join(',') : null
+    const sliceClause = facetIds ? ` AND c.sha256 IN (${holes})` : ''
+    const sliceParams = facetIds ? facetIds.ids : []
     const sql = 'SELECT c.sha256, c.ord, c.heading, c.text, d.rel, d.title, d.n_paths, bm25(chunks_fts) AS score ' +
       'FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN docs d ON d.sha256 = c.sha256 ' +
-      'WHERE chunks_fts MATCH ?' + (src ? ' AND d.source = ?' : '') + ' ORDER BY score LIMIT ?'
+      'WHERE chunks_fts MATCH ?' + (src ? ' AND d.source = ?' : '') + sliceClause + ' ORDER BY score LIMIT ?'
     // 主查詢走 worker：`node:sqlite` 是同步的，一次 132 ms 的 bm25 排序會卡住整個進程。
     // worker 不可用／掛掉 → 退回本執行緒（寧可慢，不要壞）。
     let rows = null
-    const mainParams = src ? [expr, src, k] : [expr, k]
-    const viaWorker = queryInWorker(sql, mainParams)
+    const mainParams = [...(src ? [expr, src] : [expr]), ...sliceParams, k]
+    // 切片時**不走 worker**：worker 的協定是「SQL + 固定參數個數」，而切片會讓參數個數變動。
+    // 判準：一個能動的東西不要為了省 100 ms 去改它的協定；而切片那條路本身已經只掃幾百份。
+    const viaWorker = facetIds ? null : queryInWorker(sql, mainParams)
     if (viaWorker) {
       try { rows = await viaWorker } catch { rows = null }
     }
-    if (rows === null) rows = src ? db.prepare(sql).all(expr, src, k) : db.prepare(sql).all(expr, k)
+    if (rows === null) rows = db.prepare(sql).all(...mainParams)
 
     // ── 0 命中時說清楚「為什麼」（2026-10-04）──────────────────────────────
     //
@@ -594,19 +657,65 @@ const searchTool = {
     //
     // 這不是把判準改鬆：`mode` 會明說這是 relaxed，且 `diagnose` 保留「片語 AND 為何是 0」。
     // 放寬的結果**不可以長得像精確命中**。
+    //
+    // ── 2026-12-07：**放寬不能無條件。** ──────────────────────────────────
+    //
+    // 實測（`_p0/search-usability.mjs`）：
+    //   `zzzz-quux-notation-9876` → **5 筆**
+    //   `flurble wumpus theory`   → **5 筆**
+    // 而真正該有答案的 `語域`（語料真的沒有這個詞）→ 0 筆。
+    // ⇒ **訊號是反的：真詞查不到、亂碼有結果。** 那比「安靜地回 0」更糟，因為 0 至少誠實。
+    //
+    // 病根：OR 放寬只要**任何一個**二字組命中就算命中，而 `theory`、`notation` 這種詞
+    // 在任何語料裡都有一堆。所以放寬的門檻要改成「**有沒有一個像樣的詞**」，不是「有沒有任一個」。
+    //
+    // 判準：**一個「找不到」的答案，比一個由常見字湊出來的答案誠實**——而使用者分不出後者。
+    //
+    // ── 2026-12-07 第二次修正：門檻要「全部詞都在」，不是「有兩個詞在」 ──────
+    //
+    // 第一版我寫「≥2 個詞出現 ≥3 次就放寬」，量到它**擋不住**：
+    //
+    //   `zzzz-quux-notation-9876` → zzzz=2, quux=**0**, notation=2030, **9876=3**
+    //   ⇒ 兩個通過門檻（notation、9876），於是照樣放寬出 5 筆。
+    //
+    // 而真正的判別訊號是：**這題有詞在語料裡根本不存在**（quux=0、zzzz=2）。
+    // 當「詞不在」時，放寬就是用剩下的常見詞硬湊——那不是檢索，是湊答案。
+    //
+    // 所以門檻改成：**每一個 token 都必須存在（≥3 次）才放寬。**
+    // 這正好區分兩種 0 命中：
+    //   (a) 詞都在，只是沒連在一起 → **該放寬**（`团队 分工 角色` 那種）
+    //   (b) 有詞根本不在語料裡     → **不該放寬，誠實回 0**（`flurble` 那種）
+    const relaxGate = (per) => {
+      const missing = per.filter((x) => x.chunks < 3)
+      return { missing, ok: per.length > 0 && missing.length === 0 }
+    }
     let relaxedFrom = null
+    let relaxSkipped = null
     if (rows.length === 0 && diagnose && diagnose.relax_expr) {
-      try {
-        const relaxParams = src ? [diagnose.relax_expr, src, k] : [diagnose.relax_expr, k]
-        let r = null
-        const viaWorker2 = queryInWorker(sql, relaxParams)
-        if (viaWorker2) {
-          try { r = await viaWorker2 } catch { r = null }
+      const gate = relaxGate(diagnose.per_token ?? [])
+      if (!gate.ok) {
+        relaxSkipped =
+          '放寬被跳過：' +
+          `${gate.missing.length}/${(diagnose.per_token ?? []).length} 個查詢詞在語料幾乎不存在` +
+          `（${gate.missing.map((x) => x.token + '=' + x.chunks).join('、')}）` +
+          '。詞不在語料裡時，硬放寬只會回一堆由常見字湊出來的結果——那比 0 筆更難分辨。'
+      } else {
+        try {
+          const exactlyExpr = gate.missing.length === 0
+            ? (diagnose.per_token ?? []).map((x) => '"' + x.token.replaceAll('"', '""') + '"').join(' OR ')
+            : null
+          const usableExpr = exactlyExpr
+          const relaxParams = src ? [usableExpr, src, k] : [usableExpr, k]
+          let r = null
+          const viaWorker2 = queryInWorker(sql, relaxParams)
+          if (viaWorker2) {
+            try { r = await viaWorker2 } catch { r = null }
+          }
+          if (r === null) r = db.prepare(sql).all(...relaxParams)
+          if (r.length) { rows = r; relaxedFrom = usableExpr }
+        } catch {
+          /* 放寬也失敗就維持 0 命中，不要吃掉上面那份診斷 */
         }
-        if (r === null) r = db.prepare(sql).all(...relaxParams)
-        if (r.length) { rows = r; relaxedFrom = diagnose.relax_expr }
-      } catch {
-        /* 放寬也失敗就維持 0 命中，不要吃掉上面那份診斷 */
       }
     }
     db.close()
@@ -616,6 +725,9 @@ const searchTool = {
       mode: relaxedFrom
         ? 'relaxed-OR（片語 AND 0 命中 → 已自動放寬為任一詞命中；**這些不是精確片語命中**）'
         : 'bigram-AND（片語級）',
+      // 2026-12-07：**說清楚「為什麼沒有放寬」。**
+      // 使用者拿到 0 筆時，最需要知道的是「這是語料沒有」還是「我擋住了硬湊」。
+      relax_skipped: relaxSkipped,
       hits: rows.length,
       relaxed_from: relaxedFrom,
       diagnose,

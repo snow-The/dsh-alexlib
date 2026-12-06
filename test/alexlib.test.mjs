@@ -64,8 +64,13 @@ test('buildIndex 會合併同內容不同路徑', () => {
 test('工具註冊了五個', () => {
   const tools = []
   m.apply({ tools: { register: (t) => tools.push(t) } })
+  // 2026-12-07：原本這裡寫 `alexlib_reindex`，而程式碼在 2026-11-07 就不再掛它了
+  // （`index.js:907` 的註解：不再對 agent 掛 `alexlib_reindex`），改掛的是 `alexlib_probe`。
+  //
+  // 判準：**一條測試如果它期待一個已被刻意移除的工具，那它紅的原因不是程式壞了，
+  // 是它沒有跟著那個決定更新**——而這種紅會把真正的紅淹掉。
   assert.deepEqual(tools.map((t) => t.name).sort(),
-    ['alexlib_doc', 'alexlib_list', 'alexlib_reindex', 'alexlib_search', 'alexlib_stats'])
+    ['alexlib_doc', 'alexlib_list', 'alexlib_probe', 'alexlib_search', 'alexlib_stats'])
 })
 
 test('搜尋命中，且片段取自原文而不是分詞結果', async () => {
