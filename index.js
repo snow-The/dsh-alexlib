@@ -98,6 +98,33 @@ export function tokenize(s) {
   return out
 }
 
+/**
+ * 2026-12-07：**混排查詢要按語系分組，不能全部 AND 在一起。**
+ *
+ * 實測（`_p0/test-multilingual.mjs`）：
+ *
+ *   `register 暫存器`              → **0 筆**
+ *   `AArch64 暫存器`               → **0 筆**
+ *   `speech community 語言社團`     → **0 筆**
+ *
+ * 原因很單純：片語級 AND 要求**每一個** token 都出現在同一個 chunk，而語料是英文為主，
+ * 所以中文那一半必然 0，於是整題 0——**使用者打了兩個詞，其中一個不在語料裡，就什麼都拿不到。**
+ *
+ * 判準：**一個混排查詢不是「一張 AND 表」，是「兩個各自完整的查詢」**；
+ * 把它們串成 AND，等於讓比較弱的那一半否決比較強的那一半。
+ *
+ * 所以按字集分組：`latin`（英數）與 `cjk`（漢字）各自 AND，兩組之間由呼叫端決定怎麼合。
+ */
+function groupTokens(tokens) {
+  const latin = []
+  const cjk = []
+  for (const t of tokens) {
+    if (/[\u4e00-\u9fff]/.test(t)) cjk.push(t)
+    else if (/[A-Za-z0-9]/.test(t)) latin.push(t)
+  }
+  return { latin, cjk }
+}
+
 function matchExpr(tokens) {
   const uniq = [...new Set(tokens)].filter((t) => t.length > 0)
   if (!uniq.length) return null
@@ -578,6 +605,11 @@ const searchTool = {
     const q = str(args, 'query')
     if (!q) throw new Error('query is required')
     const toks = tokenize(q)
+    // 2026-12-07：**混排查詢按語系分組查，不把兩半 AND 在一起。**
+    // 見 `groupTokens` 上面的實測：`register 暫存器` 在英文語料上必然是 0，
+    // 而那不是使用者的問題，是把兩種字集的 AND 當成一件事的問題。
+    const groups = groupTokens(toks)
+    const hasBoth = groups.latin.length > 0 && groups.cjk.length > 0
     const expr = matchExpr(toks)
     if (!expr) throw new Error('查詢裡沒有可用的詞')
     const k = num(args, 'k', 5), width = num(args, 'snippet', 160), src = str(args, 'source')
@@ -618,6 +650,46 @@ const searchTool = {
       try { rows = await viaWorker } catch { rows = null }
     }
     if (rows === null) rows = db.prepare(sql).all(...mainParams)
+
+    // ── 混排查詢：兩半分別查，再合（2026-12-07）─────────────────────────────
+    //
+    // 上面那次是「全部 token AND 在一起」。對 `register 暫存器` 這種混排，那一半必然 0
+    // ⇒ 整題 0。所以這裡再跑一次「分組查」，並把結果**按組歸因**回報。
+    //
+    // 合併規則刻意簡單且可解釋：
+    //   任一邊有結果就回傳；兩邊都有就各自取前 k，按 BM25 分數交替排（不發明新的分數）。
+    //   而 `groups` 會寫出每一邊實際幾筆——**使用者要能看到「中文那一半是 0」**，
+    //   否則他會以為整題沒東西。
+    let groupReport = null
+    if (hasBoth) {
+      const runGroup = (list) => {
+        const e = matchExpr(list)
+        if (!e) return []
+        const p = [...(src ? [e, src] : [e]), ...sliceParams, k]
+        try {
+          return db.prepare(sql).all(...p)
+        } catch {
+          return []
+        }
+      }
+      const latinRows = runGroup(groups.latin)
+      const cjkRows = runGroup(groups.cjk)
+      groupReport = { latin: latinRows.length, cjk: cjkRows.length }
+      if (rows.length === 0) {
+        // AND 是 0 ⇒ 用分組結果；兩邊都空就維持 0（那是誠實的）
+        const merged = []
+        const seen = new Set()
+        const n = Math.max(latinRows.length, cjkRows.length)
+        for (let i = 0; i < n; i++) {
+          for (const r of [latinRows[i], cjkRows[i]]) {
+            if (!r || seen.has(r.ord + ':' + r.sha256)) continue
+            seen.add(r.ord + ':' + r.sha256)
+            merged.push(r)
+          }
+        }
+        rows = merged.slice(0, k)
+      }
+    }
 
     // ── 0 命中時說清楚「為什麼」（2026-10-04）──────────────────────────────
     //
@@ -728,6 +800,9 @@ const searchTool = {
       // 2026-12-07：**說清楚「為什麼沒有放寬」。**
       // 使用者拿到 0 筆時，最需要知道的是「這是語料沒有」還是「我擋住了硬湊」。
       relax_skipped: relaxSkipped,
+      // 混排查詢時，每一邊各自幾筆。**使用者要看得到「中文那一半是 0」**，
+      // 否則他會以為整題沒東西，而不是「這一半的語料沒有」。
+      groups: groupReport,
       hits: rows.length,
       relaxed_from: relaxedFrom,
       diagnose,
